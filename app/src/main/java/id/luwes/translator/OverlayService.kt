@@ -1,0 +1,800 @@
+package id.luwes.translator
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import org.vosk.LibVosk
+import org.vosk.LogLevel
+import org.vosk.Model
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+
+class OverlayService : Service() {
+    private lateinit var wm: WindowManager
+    private var projection: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private val bgThread = HandlerThread("luwes-cap").also { it.start() }
+    private val main = Handler(Looper.getMainLooper())
+    private val lock = Any()
+    private var held: Image? = null
+    private var started = false
+    @Volatile private var alive = true
+
+    private var bubble: View? = null
+    private var panel: View? = null
+    private var overlay: View? = null
+    private var status: View? = null
+    private var lastText = ""
+
+    // ---- Mode otomatis ----
+    private var autoOn = false
+    private var autoBase: IntArray? = null
+    private var autoStable = 0L
+    private var autoFirstChange = 0L
+    private var autoPending = false
+    private var autoBusy = false
+    private var autoRebaseAt = 0L
+    private var autoLastRun = 0L
+
+    // ---- Terjemah suara ----
+    private var seg: AudioCapture? = null
+    private var voskModel: Model? = null
+    private var voskLang = ""
+    private var voskBusy = false
+    private val history = ArrayList<String>()
+    private val speechEpoch = AtomicInteger(0)
+    private var lastPartialEpoch = -1
+    private var lastPartialTr = 0L
+    private var lastPartialSrc = ""
+    private val trExec = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>())
+    private var capView: View? = null
+    private var capOrig: TextView? = null
+    private var capIdn: TextView? = null
+    private val capHide = Runnable { hideCaption() }
+
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val TYPE = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+    @Suppress("DEPRECATION")
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundCompat()
+        if (started) return START_NOT_STICKY
+        val code = intent?.getIntExtra("code", 0) ?: 0
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+            intent?.getParcelableExtra("data", Intent::class.java)
+        else intent?.getParcelableExtra<Intent>("data")
+        if (data == null) { stopSelf(); return START_NOT_STICKY }
+        started = true
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        setupCapture(code, data)
+        showBubble()
+        Toast.makeText(this, "Ketuk beruang = terjemahkan • tahan = menu", Toast.LENGTH_LONG).show()
+        // Panaskan OCR dan koneksi terjemahan agar terjemahan pertama langsung cepat
+        Thread {
+            Translator.warmUp()
+            Ocr.warmUp(Config.mode)
+        }.start()
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundCompat() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("luwes", "Penerjemah", NotificationManager.IMPORTANCE_LOW))
+        val n = Notification.Builder(this, "luwes")
+            .setContentTitle("Penerjemah Luwes aktif")
+            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        else startForeground(1, n)
+    }
+
+    private fun realSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun setupCapture(code: Int, data: Intent) {
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val mp = mpm.getMediaProjection(code, data)
+        projection = mp
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { stopSelf() }
+        }, main)
+        val (w, h) = realSize()
+        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        reader = r
+        r.setOnImageAvailableListener({ rd ->
+            val img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
+            synchronized(lock) { held?.close(); held = img }
+        }, Handler(bgThread.looper))
+        vd = mp.createVirtualDisplay(
+            "luwes", w, h, resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
+        )
+    }
+
+    private fun grab(): Bitmap? = synchronized(lock) { held?.let { toBitmap(it) } }
+
+    private fun toBitmap(img: Image): Bitmap {
+        val p = img.planes[0]
+        val bw = p.rowStride / p.pixelStride
+        val bmp = Bitmap.createBitmap(bw, img.height, Bitmap.Config.ARGB_8888)
+        p.buffer.rewind()
+        bmp.copyPixelsFromBuffer(p.buffer)
+        return if (bw != img.width) Bitmap.createBitmap(bmp, 0, 0, img.width, img.height) else bmp
+    }
+
+    /** Tanda tangan layar kecil (abu-abu 36x72) untuk mendeteksi perubahan tanpa membuat bitmap penuh. */
+    private fun grabSignature(): IntArray? = synchronized(lock) {
+        val img = held ?: return null
+        val p = img.planes[0]
+        val buf = p.buffer
+        val gw = 36
+        val gh = 72
+        val sig = IntArray(gw * gh)
+        for (j in 0 until gh) {
+            for (i in 0 until gw) {
+                val x = ((i + 0.5f) * img.width / gw).toInt()
+                val y = ((j + 0.5f) * img.height / gh).toInt()
+                val off = y * p.rowStride + x * p.pixelStride
+                val r = buf.get(off).toInt() and 0xFF
+                val g = buf.get(off + 1).toInt() and 0xFF
+                val b = buf.get(off + 2).toInt() and 0xFF
+                sig[j * gw + i] = (r + g + b) / 3
+            }
+        }
+        sig
+    }
+
+    private fun sigDiff(a: IntArray, b: IntArray): Double {
+        var c = 0
+        for (i in a.indices) if (abs(a[i] - b[i]) > 28) c++
+        return c.toDouble() / a.size
+    }
+
+    // ---------- Gelembung ----------
+    private fun showBubble() {
+        val size = dp(52)
+        val lp = WindowManager.LayoutParams(
+            size, size, TYPE, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = dp(220) }
+
+        val v = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher_round)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            alpha = 0.92f
+        }
+        var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+        var moved = false; var longFired = false
+        val longRun = Runnable { if (!moved) { longFired = true; showPanel() } }
+        v.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y
+                    moved = false; longFired = false
+                    main.postDelayed(longRun, 450)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (e.rawX - sx).toInt(); val dy = (e.rawY - sy).toInt()
+                    if (abs(dx) > 10 || abs(dy) > 10) { moved = true; main.removeCallbacks(longRun) }
+                    if (moved) { lp.x = ox + dx; lp.y = oy + dy; wm.updateViewLayout(v, lp) }
+                }
+                MotionEvent.ACTION_UP -> {
+                    main.removeCallbacks(longRun)
+                    if (moved) {
+                        val w = realSize().first
+                        lp.x = if (lp.x + size / 2 < w / 2) 0 else w - size
+                        wm.updateViewLayout(v, lp)
+                    } else if (!longFired) {
+                        if (autoOn) autoForce() else translateScreen(false)
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> main.removeCallbacks(longRun)
+            }
+            true
+        }
+        wm.addView(v, lp)
+        bubble = v
+    }
+
+    /** Cincin warna di sekitar beruang: kuning = otomatis, hijau = suara. */
+    private fun updateRing() {
+        val v = bubble ?: return
+        v.background = if (autoOn || seg != null) GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0x00000000)
+            setStroke(dp(3), if (autoOn) C_ACCENT else 0xFF4CAF50.toInt())
+        } else null
+    }
+
+    // ---------- Menu (tahan gelembung) ----------
+    private fun toggle(label: String, isOn: () -> Boolean, flip: () -> Unit): TextView {
+        lateinit var t: TextView
+        fun paint() {
+            t.text = label + if (isOn()) ": ON" else ": OFF"
+            t.background = roundBg(if (isOn()) C_ACCENT else C_SOFT, dp(24).toFloat())
+            t.setTextColor(if (isOn()) C_DARK else C_TEXT)
+        }
+        t = pill(this, label, 0, C_TEXT) { flip(); paint() }
+        paint()
+        return t
+    }
+
+    private fun showPanel() {
+        if (panel != null) return
+        clearOverlay(); hideStatus()
+        bubble?.visibility = View.GONE
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+            background = gradientBg(dp(22).toFloat())
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.add(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher_round) }, dp(30), dp(30))
+        val engine = if (Config.useClaude) "Claude" else "Gratis"
+        val title = tv(this, "Penerjemah Luwes  ·  $engine", 15f, C_TEXT, true)
+        title.setPadding(dp(10), 0, 0, 0)
+        head.addView(title)
+        box.add(head)
+
+        box.add(modeChips(this) {}, top = 10)
+
+        val tg = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tg.add(toggle("Otomatis", { autoOn }, { toggleAuto(); closePanel(true) }), 0, WRAP, 1f, side = 3)
+        tg.add(toggle("Suara", { seg != null }, { toggleAudio(); closePanel(true) }), 0, WRAP, 1f, side = 3)
+        box.add(tg, top = 10)
+
+        box.add(tv(this, "Bahasa ucapan video", 12f, C_MUTED), top = 10)
+        box.add(langChips(this), top = 4)
+
+        box.add(pill(this, "✨  Terjemahkan sekarang", C_ACCENT, C_DARK) {
+            closePanel(true)
+            if (autoOn) autoForce() else translateScreen(true)
+        }, top = 12)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.add(pill(this, "Salin hasil", C_SOFT, C_TEXT) {
+            if (lastText.isBlank()) {
+                toast("Belum ada hasil")
+            } else {
+                (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("terjemahan", lastText))
+                toast("Tersalin")
+            }
+        }, 0, WRAP, 1.3f, side = 3)
+        row.add(pill(this, "Tutup", C_SOFT, C_TEXT) { closePanel(true) }, 0, WRAP, 1f, side = 3)
+        row.add(pill(this, "Keluar", C_SOFT, C_TEXT) { stopSelf() }, 0, WRAP, 1f, side = 3)
+        box.add(row, top = 8)
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WRAP, TYPE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.BOTTOM; horizontalMargin = 0.03f; y = dp(20) }
+        wm.addView(box, lp)
+        panel = box
+    }
+
+    private fun closePanel(restoreBubble: Boolean) {
+        panel?.let { runCatching { wm.removeView(it) } }
+        panel = null
+        if (restoreBubble) bubble?.visibility = View.VISIBLE
+    }
+
+    // ---------- Pil status ----------
+    private fun showStatus(msg: String, autoHideMs: Long = 0) {
+        hideStatus()
+        val t = tv(this, msg, 13f, C_DARK, true)
+        t.setPadding(dp(16), dp(8), dp(16), dp(8))
+        t.background = roundBg(C_ACCENT, dp(20).toFloat())
+        val lp = WindowManager.LayoutParams(
+            WRAP, WRAP, TYPE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(48) }
+        wm.addView(t, lp)
+        status = t
+        if (autoHideMs > 0) main.postDelayed({ if (status === t) hideStatus() }, autoHideMs)
+    }
+
+    private fun hideStatus() {
+        status?.let { runCatching { wm.removeView(it) } }
+        status = null
+    }
+
+    // ---------- Terjemahan menimpa layar ----------
+    private fun showOverlay(blocks: List<Block>, touchable: Boolean) {
+        clearOverlay()
+        val (w, h) = realSize()
+        val v = ResultOverlay(this, blocks) {
+            clearOverlay()
+            hideStatus()
+            bubble?.visibility = View.VISIBLE
+        }
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val lp = WindowManager.LayoutParams(w, h, TYPE, flags, PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+            // Android 12+: sentuhan hanya diteruskan ke aplikasi di bawah jika alpha jendela <= 0.8
+            if (!touchable) alpha = 0.8f
+            if (Build.VERSION.SDK_INT >= 28)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        wm.addView(v, lp)
+        overlay = v
+    }
+
+    private fun clearOverlay() {
+        overlay?.let { runCatching { wm.removeView(it) } }
+        overlay = null
+    }
+
+    /** OCR + terjemahan; onDone dipanggil di thread utama. */
+    private fun runPipeline(bmp: Bitmap, mode: Mode, onDone: (List<Block>?, String?) -> Unit) {
+        Thread {
+            val blocks = try {
+                Ocr.recognize(bmp, mode).take(40)
+            } catch (e: Exception) {
+                main.post { if (alive) onDone(null, "OCR gagal: ${e.message}") }
+                return@Thread
+            }
+            if (blocks.isEmpty()) {
+                main.post { if (alive) onDone(null, "Tidak ada teks terdeteksi") }
+                return@Thread
+            }
+            Translator.lastError = null
+            Translator.note = null
+            val outs = Translator.translateBlocks(mode, blocks.map { it.text })
+            blocks.forEachIndexed { i, b -> b.out = outs.getOrElse(i) { "" } }
+            val shown = blocks.filter { it.out.isNotBlank() }
+            main.post {
+                if (!alive) return@post
+                if (shown.isEmpty()) onDone(null, "Terjemahan gagal: ${Translator.lastError ?: "cek internet"}")
+                else onDone(shown, null)
+            }
+        }.start()
+    }
+
+    private fun listText(shown: List<Block>) =
+        shown.mapIndexed { i, b -> "${i + 1}. ${b.out}" }.joinToString("\n")
+
+    /** Terjemahan satu kali. Tidak lagi menunggu 500 ms: layar langsung diambil. */
+    private fun translateScreen(fromPanel: Boolean) {
+        val had = overlay != null
+        clearOverlay()
+        hideStatus()
+        main.postDelayed({
+            if (!alive) return@postDelayed
+            val bmp = grab()
+            if (bmp == null) {
+                showStatus("Gagal mengambil layar, coba lagi", 2500)
+                return@postDelayed
+            }
+            showStatus("Menerjemahkan…")
+            runPipeline(bmp, Config.mode) { shown, err ->
+                hideStatus()
+                if (shown == null) {
+                    showStatus(err ?: "Gagal", 3000)
+                } else {
+                    lastText = listText(shown)
+                    bubble?.visibility = View.GONE
+                    showOverlay(shown, true)
+                    showStatus(Translator.note ?: "Ketuk layar untuk menutup", 2000)
+                }
+            }
+        }, if (had || fromPanel) 150L else 0L)
+    }
+
+    // ================= MODE OTOMATIS =================
+    private val autoTick = object : Runnable {
+        override fun run() {
+            if (!alive || !autoOn) return
+            try { autoStep() } catch (_: Exception) { }
+            main.postDelayed(this, 250)
+        }
+    }
+
+    private fun toggleAuto() {
+        if (autoOn) stopAuto() else startAuto()
+    }
+
+    private fun startAuto() {
+        autoOn = true
+        autoBase = null; autoPending = true; autoStable = 0L; autoFirstChange = SystemClock.uptimeMillis()
+        autoBusy = false; autoRebaseAt = 0L; autoLastRun = 0L
+        updateRing()
+        toast("Otomatis aktif: terjemahan muncul saat konten berubah")
+        main.post(autoTick)
+    }
+
+    private fun stopAuto() {
+        autoOn = false
+        main.removeCallbacks(autoTick)
+        clearOverlay()
+        updateRing()
+    }
+
+    private fun autoForce() {
+        clearOverlay()
+        autoPending = true
+        autoStable = 0L
+        autoFirstChange = 0L
+        autoLastRun = 0L
+    }
+
+    private fun autoStep() {
+        if (autoBusy) return
+        val sig = grabSignature() ?: return
+        val now = SystemClock.uptimeMillis()
+        if (autoRebaseAt != 0L) {
+            if (now >= autoRebaseAt) { autoBase = sig; autoRebaseAt = 0L }
+            return
+        }
+        val base = autoBase
+        if (base == null) { autoBase = sig; autoPending = true; autoStable = now; return }
+        if (sigDiff(sig, base) > 0.012) {
+            autoBase = sig
+            autoStable = now
+            if (!autoPending) autoFirstChange = now
+            autoPending = true
+            if (overlay != null) clearOverlay()
+            return
+        }
+        // Konten berhenti berubah 450 ms, atau terus berubah >2,5 detik (misal video): terjemahkan
+        val ready = now - autoStable >= 450 || now - autoFirstChange >= 2500
+        if (autoPending && panel == null && ready && now - autoLastRun >= 700) {
+            autoPending = false
+            autoLastRun = now
+            autoTranslate(sig)
+        }
+    }
+
+    private fun autoTranslate(sigStart: IntArray) {
+        autoBusy = true
+        val had = overlay != null
+        if (had) clearOverlay()
+        main.postDelayed({
+            if (!alive || !autoOn) { autoBusy = false; return@postDelayed }
+            val bmp = grab()
+            if (bmp == null) { autoBusy = false; return@postDelayed }
+            runPipeline(bmp, Config.mode) { shown, _ ->
+                autoBusy = false
+                if (!autoOn) return@runPipeline
+                val cur = grabSignature()
+                if (shown != null && cur != null && sigDiff(cur, sigStart) <= 0.012) {
+                    lastText = listText(shown)
+                    showOverlay(shown, false)
+                    autoRebaseAt = SystemClock.uptimeMillis() + 400
+                } else if (shown != null && cur != null) {
+                    // konten berubah saat menerjemahkan: ulangi segera (hasil lama ada di cache)
+                    autoBase = cur
+                    autoPending = true
+                    autoStable = SystemClock.uptimeMillis()
+                    autoFirstChange = autoStable
+                    autoLastRun = 0L
+                }
+            }
+        }, if (had) 150L else 0L)
+    }
+
+    // ================= TERJEMAH SUARA =================
+    private fun toggleAudio() {
+        if (seg != null) { stopAudio(); return }
+        if (voskBusy) { toast("Sedang menyiapkan model suara…"); return }
+        if (Build.VERSION.SDK_INT < 29) { toast("Terjemah suara butuh Android 10 atau lebih baru"); return }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            toast("Izin mikrofon belum diberikan. Buka aplikasi dan izinkan.")
+            return
+        }
+        if (Config.sttOffline) startOffline()
+        else {
+            if (Config.sttKey.isBlank()) { toast("Isi kunci Whisper di aplikasi, atau pilih mode Offline"); return }
+            startWhisper()
+        }
+    }
+
+    private fun stopAudio() {
+        seg?.stop()
+        seg = null
+        hideCaption()
+        updateRing()
+    }
+
+    // ---- Whisper ----
+    private fun startWhisper() {
+        val mp = projection ?: return
+        val sink = WhisperSink(
+            { pcm -> handleChunk(pcm) },
+            { msg -> main.post { if (alive) showStatus(msg, 3000) } }
+        )
+        val cap = AudioCapture(mp, sink) { msg -> main.post { if (alive) showStatus(msg, 3000) } }
+        if (cap.start()) {
+            seg = cap
+            toast("Suara aktif (Whisper). Putar videonya.")
+        } else {
+            sink.close()
+        }
+        updateRing()
+    }
+
+    /** Thread pekerja: Whisper -> terjemahan -> subtitle. */
+    private fun handleChunk(pcm: ByteArray) {
+        Stt.lastError = null
+        val orig = Stt.transcribe(pcm, Config.sttLang)
+        if (orig == null) {
+            val e = Stt.lastError
+            if (e != null) main.post { if (alive) showStatus(e, 3000) }
+            return
+        }
+        if (orig.isBlank()) return
+        val prev = synchronized(history) { history.takeLast(2).toList() }
+        if (prev.isNotEmpty() && prev.last() == orig) return
+        val idn = Translator.translateSpeech(orig, prev)
+        synchronized(history) {
+            history.add(orig)
+            if (history.size > 6) history.removeAt(0)
+        }
+        if (idn.isBlank()) return
+        main.post { if (alive && seg != null) setCaption(orig, idn) }
+    }
+
+    // ---- Offline (Vosk) ----
+    private fun startOffline() {
+        val info = VoskModels.info(Config.sttLang)
+        if (info == null) {
+            toast("Bahasa ini belum didukung mode offline. Pilih Inggris, Jepang, Korea, Mandarin, Spanyol, atau Prancis.")
+            return
+        }
+        if (Config.sttLang == "auto") toast("Mode offline tidak bisa mendeteksi bahasa, memakai Inggris. Pilih bahasa di menu.")
+        val lang = if (Config.sttLang == "auto") "en" else Config.sttLang
+        if (!VoskModels.isReady(this, info)) {
+            voskBusy = true
+            showStatus("Mengunduh model suara ${info.label} (${info.mb} MB)…")
+            Thread {
+                var err: String? = null
+                try {
+                    VoskModels.download(this, info) { p ->
+                        main.post { if (alive) showStatus("Mengunduh model ${info.label}… $p%") }
+                    }
+                } catch (e: Exception) {
+                    err = e.message ?: "gagal"
+                }
+                main.post {
+                    voskBusy = false
+                    if (!alive) return@post
+                    hideStatus()
+                    if (err != null) showStatus("Unduh model gagal: $err", 4000)
+                    else loadAndStartVosk(info, lang)
+                }
+            }.start()
+            return
+        }
+        loadAndStartVosk(info, lang)
+    }
+
+    private fun loadAndStartVosk(info: VoskModels.Info, lang: String) {
+        if (voskModel != null && voskLang == lang) {
+            startVoskCapture(voskModel!!, lang)
+            return
+        }
+        voskBusy = true
+        showStatus("Memuat model suara…")
+        Thread {
+            var model: Model? = null
+            var err: String? = null
+            try {
+                LibVosk.setLogLevel(LogLevel.WARNINGS)
+                model = Model(VoskModels.dir(this, info).absolutePath)
+            } catch (t: Throwable) {
+                err = t.message ?: "gagal memuat"
+            }
+            main.post {
+                voskBusy = false
+                if (!alive) { runCatching { model?.close() }; return@post }
+                hideStatus()
+                if (model == null) {
+                    showStatus("Model gagal dimuat: $err", 4000)
+                } else {
+                    val old = voskModel
+                    voskModel = model
+                    voskLang = lang
+                    if (old != null) main.postDelayed({ runCatching { old.close() } }, 2000)
+                    startVoskCapture(model, lang)
+                }
+            }
+        }.start()
+    }
+
+    private fun startVoskCapture(model: Model, lang: String) {
+        val mp = projection ?: return
+        val sink = try {
+            VoskSink(model, { t -> onPartialSpeech(t, lang) }, { t -> onFinalSpeech(t, lang) })
+        } catch (t: Throwable) {
+            showStatus("Mesin suara offline gagal: ${t.message}", 4000)
+            return
+        }
+        val cap = AudioCapture(mp, sink) { msg -> main.post { if (alive) showStatus(msg, 3000) } }
+        if (cap.start()) {
+            seg = cap
+            toast("Suara aktif (offline). Putar videonya.")
+        } else {
+            sink.close()
+        }
+        updateRing()
+    }
+
+    private val cjkGap = Regex("(?<=[\\u3040-\\u30FF\\u3400-\\u9FFF]) +(?=[\\u3040-\\u30FF\\u3400-\\u9FFF])")
+
+    private fun cleanSpeech(t: String, lang: String): String {
+        val x = t.trim()
+        return if (lang == "ja" || lang == "zh") cjkGap.replace(x, "") else x
+    }
+
+    private fun longEnough(t: String, lang: String) =
+        if (lang == "ja" || lang == "zh") t.length >= 6 else t.split(" ").size >= 3
+
+    /** Thread Vosk: teks sebagian tampil langsung; diterjemahkan tiap ~1,4 detik selama kalimat berjalan. */
+    private fun onPartialSpeech(raw: String, lang: String) {
+        val t = cleanSpeech(raw, lang)
+        if (t.isBlank()) return
+        val ep = speechEpoch.get()
+        val fresh = lastPartialEpoch != ep
+        lastPartialEpoch = ep
+        main.post { if (alive && seg != null) setCaption(t, if (fresh) "" else null) }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPartialTr > 1400 && longEnough(t, lang) && t != lastPartialSrc && trExec.queue.isEmpty()) {
+            lastPartialTr = now
+            lastPartialSrc = t
+            trExec.execute {
+                val prev = synchronized(history) { history.takeLast(2).toList() }
+                val idn = Translator.translateSpeech(t, prev)
+                if (idn.isNotBlank() && speechEpoch.get() == ep)
+                    main.post { if (alive && seg != null && speechEpoch.get() == ep) setCaption(null, idn) }
+            }
+        }
+    }
+
+    private fun onFinalSpeech(raw: String, lang: String) {
+        val t = cleanSpeech(raw, lang)
+        if (t.isBlank()) return
+        speechEpoch.incrementAndGet()
+        main.post { if (alive && seg != null) setCaption(t, null) }
+        trExec.execute {
+            val prev = synchronized(history) { history.takeLast(2).toList() }
+            val idn = Translator.translateSpeech(t, prev)
+            synchronized(history) {
+                history.add(t)
+                if (history.size > 6) history.removeAt(0)
+            }
+            if (idn.isNotBlank()) main.post { if (alive && seg != null) setCaption(null, idn) }
+        }
+    }
+
+    // ---- Subtitle ----
+    private fun ensureCaption() {
+        if (capView != null) return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(10))
+            background = roundBg(0xE6000000.toInt(), dp(14).toFloat())
+        }
+        val o = tv(this, "", 12f, C_MUTED)
+        o.gravity = Gravity.CENTER
+        val t = tv(this, "", 17f, C_TEXT, true)
+        t.gravity = Gravity.CENTER
+        t.visibility = View.GONE
+        box.addView(o)
+        box.addView(t)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WRAP, TYPE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM
+            horizontalMargin = 0.04f
+            y = dp(96)
+            alpha = 0.8f
+        }
+        wm.addView(box, lp)
+        capView = box
+        capOrig = o
+        capIdn = t
+    }
+
+    /** orig/idn null = biarkan apa adanya; "" = kosongkan. */
+    private fun setCaption(orig: String?, idn: String?) {
+        ensureCaption()
+        if (orig != null) {
+            capOrig?.text = orig
+            capOrig?.visibility = if (Config.showOrig && orig.isNotBlank()) View.VISIBLE else View.GONE
+        }
+        if (idn != null) {
+            capIdn?.text = idn
+            capIdn?.visibility = if (idn.isBlank()) View.GONE else View.VISIBLE
+        }
+        main.removeCallbacks(capHide)
+        main.postDelayed(capHide, 7000)
+    }
+
+    private fun hideCaption() {
+        main.removeCallbacks(capHide)
+        capView?.let { runCatching { wm.removeView(it) } }
+        capView = null; capOrig = null; capIdn = null
+    }
+
+    override fun onDestroy() {
+        alive = false
+        main.removeCallbacks(autoTick)
+        seg?.stop(); seg = null
+        trExec.shutdownNow()
+        if (started) {
+            clearOverlay()
+            hideStatus()
+            hideCaption()
+            panel?.let { runCatching { wm.removeView(it) } }
+            bubble?.let { runCatching { wm.removeView(it) } }
+        }
+        val vm = voskModel
+        voskModel = null
+        if (vm != null) Thread { Thread.sleep(1500); runCatching { vm.close() } }.start()
+        Ocr.release()
+        synchronized(lock) { held?.close(); held = null }
+        vd?.release(); reader?.close()
+        runCatching { projection?.stop() }
+        bgThread.quitSafely()
+        super.onDestroy()
+    }
+}
