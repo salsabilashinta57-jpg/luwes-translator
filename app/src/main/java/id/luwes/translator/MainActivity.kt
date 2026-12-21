@@ -29,8 +29,8 @@ class MainActivity : Activity() {
     private lateinit var tabFree: TextView
     private lateinit var tabPro: TextView
     private lateinit var desc: TextView
-    private lateinit var sttOff: TextView
-    private lateinit var sttWh: TextView
+    private lateinit var srcRow: OptionRow
+    private lateinit var engRow: OptionRow
     private lateinit var whBox: LinearLayout
     private lateinit var sttDesc: TextView
 
@@ -62,20 +62,25 @@ class MainActivity : Activity() {
             "Tanpa API key. Teks dibaca di HP, diterjemahkan gratis, lalu ditempel di atas balon. Cocok untuk harian."
     }
 
-    private fun selectStt(offline: Boolean) {
-        Config.sttOffline = offline
-        sttOff.background = roundBg(if (offline) C_ACCENT else C_SOFT, dp(22).toFloat())
-        sttOff.setTextColor(if (offline) C_DARK else C_TEXT)
-        sttWh.background = roundBg(if (!offline) C_ACCENT else C_SOFT, dp(22).toFloat())
-        sttWh.setTextColor(if (!offline) C_DARK else C_TEXT)
-        whBox.visibility = if (offline) View.GONE else View.VISIBLE
-        sttDesc.text = if (offline)
-            "Tanpa kunci. Model suara (sekitar 40 sampai 80 MB) diunduh sekali saat pertama dipakai, setelah itu " +
-                "pengenalan suara berjalan di HP. Pilih bahasa ucapan di bawah (tidak bisa auto). Cukup akurat untuk " +
-                "suara jernih; musik keras atau suara bising menurunkan akurasi."
-        else
-            "Paling akurat memakai Whisper. Daftar gratis di console.groq.com, buat API Key (gsk_...), lalu tempel " +
-                "di bawah. Kunci OpenAI (sk-...) juga bisa."
+    private fun refreshStt() {
+        srcRow.refresh()
+        engRow.refresh()
+        val e = Config.sttEngine
+        whBox.visibility = if (e == "whisper") View.VISIBLE else View.GONE
+        val mic = Config.audioSrc == "mic" || e == "google"
+        val srcNote = if (mic) " Sumber mikrofon: putar video lewat speaker, bukan headset."
+        else " Sumber audio aplikasi: suara video diambil langsung (Android 10+)."
+        sttDesc.text = when (e) {
+            "google" ->
+                "Online gratis: memakai pengenal suara Google bawaan HP (tanpa kunci, butuh internet). Hanya bisa " +
+                    "mendengar lewat mikrofon. Akurasi baik; kadang terdengar bunyi \"bip\" dari sistem."
+            "whisper" ->
+                "Whisper: paling akurat. Daftar gratis di console.groq.com, buat API Key (gsk_...), lalu tempel di " +
+                    "bawah. Kunci OpenAI (sk-...) juga bisa." + srcNote
+            else ->
+                "Offline: pengenalan suara berjalan di HP. Model (sekitar 40 sampai 80 MB) diunduh sekali saat " +
+                    "pertama dipakai. Pilih bahasa ucapan di bawah (tidak bisa auto)." + srcNote
+        }
     }
 
     override fun onCreate(b: Bundle?) {
@@ -129,12 +134,18 @@ class MainActivity : Activity() {
         // Kartu terjemah suara
         val vid = card(this)
         vid.add(tv(this, "Terjemah suara video", 16f, C_TEXT, true))
-        val stabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        sttOff = pill(this, "Offline (tanpa kunci)", 0, 0) { selectStt(true) }
-        sttWh = pill(this, "Whisper (akurat)", 0, 0) { selectStt(false) }
-        stabs.add(sttOff, 0, WRAP, 1f, side = 3)
-        stabs.add(sttWh, 0, WRAP, 1f, side = 3)
-        vid.add(stabs, top = 10)
+        vid.add(tv(this, "Sumber audio", 13f, C_TEXT, true), top = 10)
+        srcRow = optionRow(
+            this, listOf("Audio aplikasi" to "app", "Mikrofon" to "mic"),
+            { Config.audioSrc }, { Config.audioSrc = it }
+        ) { normalizeStt(true); refreshStt() }
+        vid.add(srcRow.view, top = 6)
+        vid.add(tv(this, "Mesin pengenal suara", 13f, C_TEXT, true), top = 12)
+        engRow = optionRow(
+            this, listOf("Offline" to "offline", "Online gratis" to "google", "Whisper (kunci)" to "whisper"),
+            { Config.sttEngine }, { Config.sttEngine = it }
+        ) { normalizeStt(false); refreshStt() }
+        vid.add(engRow.view, top = 6)
         sttDesc = tv(this, "", 12.5f, C_MUTED)
         vid.add(sttDesc, top = 8)
         whBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -143,9 +154,21 @@ class MainActivity : Activity() {
         whBox.add(sttKey, top = 8)
         whBox.add(sttModel, top = 8)
         vid.add(whBox)
-        selectStt(Config.sttOffline)
+        refreshStt()
         vid.add(tv(this, "Bahasa ucapan di video", 13f, C_TEXT, true), top = 12)
         vid.add(langChips(this), top = 6)
+        vid.add(tv(this, "Tunda subtitle", 13f, C_TEXT, true), top = 12)
+        vid.add(
+            optionRow(
+                this,
+                listOf("Langsung" to "0", "0,2 dtk" to "200", "0,4 dtk" to "400", "0,7 dtk" to "700", "1 dtk" to "1000"),
+                { Config.subDelayMs.toString() }, { Config.subDelayMs = it.toInt() }
+            ).view, top = 6
+        )
+        vid.add(
+            tv(this, "Pakai 0,2 sampai 0,4 dtk bila suara headset Bluetooth terdengar lebih lambat dari subtitle.", 12f, C_MUTED),
+            top = 6
+        )
         vid.add(
             tv(this, "Mode offline mendukung Inggris, Jepang, Korea, Mandarin, Spanyol, dan Prancis.", 12f, C_MUTED),
             top = 6

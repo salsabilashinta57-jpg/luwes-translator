@@ -39,10 +39,20 @@ object Config {
         get() = p.getString("sttlang", "auto") ?: "auto"
         set(v) { p.edit().putString("sttlang", v).apply() }
 
-    /** true = pengenal suara offline (tanpa kunci), false = Whisper (butuh kunci). */
-    var sttOffline: Boolean
-        get() = p.getBoolean("sttoffline", true)
-        set(v) { p.edit().putBoolean("sttoffline", v).apply() }
+    /** Mesin pengenal suara: "offline" (Vosk), "google" (online gratis, mikrofon saja), "whisper" (kunci). */
+    var sttEngine: String
+        get() = p.getString("sttengine", null) ?: (if (p.getBoolean("sttoffline", true)) "offline" else "whisper")
+        set(v) { p.edit().putString("sttengine", v).apply() }
+
+    /** Sumber audio: "app" (suara dari aplikasi lain) atau "mic" (mikrofon). */
+    var audioSrc: String
+        get() = p.getString("audiosrc", "app") ?: "app"
+        set(v) { p.edit().putString("audiosrc", v).apply() }
+
+    /** Tunda subtitle (ms) untuk mengimbangi keterlambatan headset Bluetooth. 0 = langsung. */
+    var subDelayMs: Int
+        get() = p.getInt("subdelay", 0)
+        set(v) { p.edit().putInt("subdelay", v).apply() }
 
     var showOrig: Boolean
         get() = p.getBoolean("showorig", true)

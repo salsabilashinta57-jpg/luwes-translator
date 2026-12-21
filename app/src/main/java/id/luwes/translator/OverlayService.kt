@@ -75,7 +75,7 @@ class OverlayService : Service() {
     private var autoLastRun = 0L
 
     // ---- Terjemah suara ----
-    private var seg: AudioCapture? = null
+    private var seg: AudioStopper? = null
     private var voskModel: Model? = null
     private var voskLang = ""
     private var voskBusy = false
@@ -83,6 +83,12 @@ class OverlayService : Service() {
     private val speechEpoch = AtomicInteger(0)
     private var lastPartialTr = 0L
     private var lastPartialSrc = ""
+    @Volatile private var pendingP: Pair<Int, String>? = null
+    @Volatile private var lastTrMs = 0L
+    @Volatile private var lastRecMs = 0L
+    @Volatile private var speechStartAt = 0L
+    private var firstPartialEp = -1
+    private var lastPartialShown = ""
     // Terjemahan sebagian dan akhir dipisah agar hasil akhir tidak mengantre di belakang yang sebagian
     private val trPartial = Executors.newSingleThreadExecutor()
     private val trFinal = Executors.newSingleThreadExecutor()
@@ -136,9 +142,17 @@ class OverlayService : Service() {
             .setContentTitle("Penerjemah Luwes aktif")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .build()
-        if (Build.VERSION.SDK_INT >= 29)
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        else startForeground(1, n)
+        if (Build.VERSION.SDK_INT >= 29) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (Build.VERSION.SDK_INT >= 30 &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            try {
+                startForeground(1, n, type)
+            } catch (e: Exception) {
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            }
+        } else startForeground(1, n)
     }
 
     private fun realSize(): Pair<Int, Int> {
@@ -309,6 +323,28 @@ class OverlayService : Service() {
 
         box.add(tv(this, "Bahasa ucapan video", 12f, C_MUTED), top = 10)
         box.add(langChips(this), top = 4)
+
+        lateinit var rowSrc: OptionRow
+        lateinit var rowEng: OptionRow
+        rowSrc = optionRow(
+            this, listOf("Audio aplikasi" to "app", "Mikrofon" to "mic"),
+            { Config.audioSrc }, { Config.audioSrc = it }
+        ) { normalizeStt(true); rowSrc.refresh(); rowEng.refresh() }
+        rowEng = optionRow(
+            this, listOf("Offline" to "offline", "Online gratis" to "google", "Whisper" to "whisper"),
+            { Config.sttEngine }, { Config.sttEngine = it }
+        ) { normalizeStt(false); rowSrc.refresh(); rowEng.refresh() }
+        box.add(tv(this, "Sumber audio", 12f, C_MUTED), top = 8)
+        box.add(rowSrc.view, top = 4)
+        box.add(tv(this, "Mesin suara", 12f, C_MUTED), top = 8)
+        box.add(rowEng.view, top = 4)
+        val rowDelay = optionRow(
+            this,
+            listOf("Langsung" to "0", "0,2 dtk" to "200", "0,4 dtk" to "400", "0,7 dtk" to "700", "1 dtk" to "1000"),
+            { Config.subDelayMs.toString() }, { Config.subDelayMs = it.toInt() }
+        )
+        box.add(tv(this, "Tunda subtitle (cocokkan dengan headset Bluetooth)", 12f, C_MUTED), top = 8)
+        box.add(rowDelay.view, top = 4)
 
         val act = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         act.add(pill(this, "✨  Terjemahkan", C_ACCENT, C_DARK) {
@@ -550,18 +586,30 @@ class OverlayService : Service() {
     }
 
     // ================= TERJEMAH SUARA =================
+    private fun micSource() = Config.audioSrc == "mic"
+
     private fun toggleAudio() {
         if (seg != null) { stopAudio(); return }
         if (voskBusy) { toast("Sedang menyiapkan model suara…"); return }
-        if (Build.VERSION.SDK_INT < 29) { toast("Terjemah suara butuh Android 10 atau lebih baru"); return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             showStatus("Izin mikrofon belum diberikan. Buka Pengaturan > Aplikasi > Penerjemah Luwes > Izin > Mikrofon.", 7000)
             return
         }
-        if (Config.sttOffline) startOffline()
-        else {
-            if (Config.sttKey.isBlank()) { toast("Isi kunci Whisper di aplikasi, atau pilih mode Offline"); return }
-            startWhisper()
+        val engine = Config.sttEngine
+        if (engine == "google") Config.audioSrc = "mic"   // pengenal Google hanya bisa lewat mikrofon
+        if (!micSource() && Build.VERSION.SDK_INT < 29) {
+            showStatus("Audio aplikasi butuh Android 10 atau lebih baru. Pilih sumber Mikrofon.", 6000)
+            return
+        }
+        // Agar mikrofon tidak dibisukan Android 14+, jenis layanan latar diperbarui memuat 'mikrofon'
+        if (micSource()) startForegroundCompat()
+        when (engine) {
+            "google" -> startGoogle()
+            "whisper" -> {
+                if (Config.sttKey.isBlank()) { toast("Isi kunci Whisper di aplikasi, atau pilih mesin lain"); return }
+                startWhisper()
+            }
+            else -> startOffline()
         }
     }
 
@@ -572,6 +620,13 @@ class OverlayService : Service() {
         updateRing()
     }
 
+    /** Tampilkan di thread utama, setelah jeda penyesuaian (mengimbangi headset Bluetooth). */
+    private fun postCap(block: () -> Unit) {
+        val d = Config.subDelayMs.toLong()
+        val r = Runnable { if (alive && seg != null) block() }
+        if (d <= 0L) main.post(r) else main.postDelayed(r, d)
+    }
+
     // ---- Whisper ----
     private fun startWhisper() {
         val mp = projection ?: return
@@ -579,7 +634,7 @@ class OverlayService : Service() {
             { pcm -> handleChunk(pcm) },
             { msg -> main.post { if (alive) showStatus(msg, 3000) } }
         )
-        val cap = AudioCapture(mp, sink, { msg -> main.post { if (alive) showStatus(msg, 6000) } }, { rms -> onAudioLevel(rms) })
+        val cap = AudioCapture(mp, sink, { msg -> main.post { if (alive) showStatus(msg, 6000) } }, { rms -> onAudioLevel(rms) }, micSource())
         if (cap.start()) {
             seg = cap
             toast("Suara aktif (Whisper). Putar videonya.")
@@ -603,19 +658,40 @@ class OverlayService : Service() {
         val prev = synchronized(history) { history.takeLast(2).toList() }
         if (prev.isNotEmpty() && prev.last() == orig) return
         val ep = speechEpoch.incrementAndGet()
-        main.post { if (alive && seg != null) setCaption(ep, orig, null) }
+        postCap { setCaption(ep, orig, null) }
         Translator.lastError = null
+        val t0 = SystemClock.uptimeMillis()
         val idn = Translator.translateSpeech(orig, prev)
+        lastTrMs = SystemClock.uptimeMillis() - t0
         synchronized(history) {
             history.add(orig)
             if (history.size > 6) history.removeAt(0)
         }
         if (idn.isNotBlank()) {
-            main.post { if (alive && seg != null) setCaption(ep, null, idn) }
+            postCap { setCaption(ep, null, idn) }
         } else {
             val e = Translator.lastError
             if (e != null) main.post { if (alive) showStatus("Terjemahan gagal: $e", 2500) }
         }
+    }
+
+    // ---- Online gratis (Google, mikrofon) ----
+    private fun startGoogle() {
+        val lang = if (Config.sttLang == "auto") "en" else Config.sttLang
+        if (Config.sttLang == "auto") toast("Online tidak mendeteksi bahasa otomatis, memakai Inggris. Pilih bahasa ucapan di menu.")
+        val g = GoogleSpeech(
+            this, main, lang,
+            { t -> onPartialSpeech(t, lang) },
+            { t -> onFinalSpeech(t, lang) },
+            { msg -> showStatus(msg, 4500) },
+            { lv -> onAudioLevel(lv) }
+        )
+        if (g.start()) {
+            seg = g
+            beginAudioUi("Online")
+            showStatus("Suara aktif (online, mikrofon). Putar videonya lewat speaker.", 3500)
+        }
+        updateRing()
     }
 
     // ---- Offline (Vosk) ----
@@ -693,7 +769,7 @@ class OverlayService : Service() {
             showStatus("Mesin suara offline gagal: ${t.message}", 4000)
             return
         }
-        val cap = AudioCapture(mp, sink, { msg -> main.post { if (alive) showStatus(msg, 6000) } }, { rms -> onAudioLevel(rms) })
+        val cap = AudioCapture(mp, sink, { msg -> main.post { if (alive) showStatus(msg, 6000) } }, { rms -> onAudioLevel(rms) }, micSource())
         if (cap.start()) {
             seg = cap
             toast("Suara aktif (offline). Putar videonya.")
@@ -715,29 +791,48 @@ class OverlayService : Service() {
         if (lang == "ja" || lang == "zh") t.length >= 4 else t.split(" ").size >= 2
 
     /**
-     * Thread Vosk: teks asli sebagian tampil langsung; terjemahannya diperbarui tiap ~0,7 detik selama
-     * kalimat berjalan. Tiap kalimat punya nomor (epoch) supaya hasil lama tidak menimpa kalimat baru.
+     * Teks asli sebagian tampil begitu pengenal mengeluarkannya (tiap ~100 ms). Terjemahannya memakai pola
+     * "terbaru menang": begitu satu terjemahan selesai, langsung mengerjakan teks paling baru, tanpa menunggu
+     * pewaktu. Jadi keterlambatan terjemahan sebatas waktu satu permintaan jaringan.
      */
     private fun onPartialSpeech(raw: String, lang: String) {
         val t = cleanSpeech(raw, lang)
         if (t.isBlank()) return
-        val ep = speechEpoch.get()
-        main.post { if (alive && seg != null) setCaption(ep, t, null) }
         val now = SystemClock.uptimeMillis()
-        if (now - lastPartialTr >= 700 && longEnough(t, lang) && t != lastPartialSrc &&
-            partialBusy.compareAndSet(false, true)
-        ) {
-            lastPartialTr = now
-            lastPartialSrc = t
-            trPartial.execute {
-                try {
+        val ep = speechEpoch.get()
+        if (firstPartialEp != ep) {
+            firstPartialEp = ep
+            val d = now - speechStartAt
+            if (d in 0..6000) lastRecMs = d
+        }
+        postCap { setCaption(ep, t, null) }
+        if (longEnough(t, lang) && t != lastPartialShown) {
+            pendingP = ep to t
+            kickPartial()
+        }
+    }
+
+    private fun kickPartial() {
+        if (!partialBusy.compareAndSet(false, true)) return
+        trPartial.execute {
+            try {
+                while (true) {
+                    val p = pendingP ?: break
+                    pendingP = null
+                    val ep = p.first
+                    val t = p.second
+                    if (ep <= finalStartedEp) continue
                     val prev = synchronized(history) { history.takeLast(2).toList() }
+                    val t0 = SystemClock.uptimeMillis()
                     val idn = Translator.translateSpeech(t, prev)
+                    lastTrMs = SystemClock.uptimeMillis() - t0
+                    lastPartialShown = t
                     if (idn.isNotBlank() && ep > finalStartedEp)
-                        main.post { if (alive && seg != null && ep > finalStartedEp) setCaption(ep, null, idn) }
-                } finally {
-                    partialBusy.set(false)
+                        postCap { if (ep > finalStartedEp) setCaption(ep, null, idn) }
                 }
+            } finally {
+                partialBusy.set(false)
+                if (pendingP != null) kickPartial()
             }
         }
     }
@@ -747,17 +842,20 @@ class OverlayService : Service() {
         if (t.isBlank()) return
         val ep = speechEpoch.getAndIncrement()
         finalStartedEp = ep
-        main.post { if (alive && seg != null) setCaption(ep, t, null) }
+        pendingP = null
+        postCap { setCaption(ep, t, null) }
         trFinal.execute {
             val prev = synchronized(history) { history.takeLast(2).toList() }
             Translator.lastError = null
+            val t0 = SystemClock.uptimeMillis()
             val idn = Translator.translateSpeech(t, prev)
+            lastTrMs = SystemClock.uptimeMillis() - t0
             synchronized(history) {
                 history.add(t)
                 if (history.size > 6) history.removeAt(0)
             }
             if (idn.isNotBlank()) {
-                main.post { if (alive && seg != null) setCaption(ep, null, idn) }
+                postCap { setCaption(ep, null, idn) }
             } else {
                 val e = Translator.lastError
                 if (e != null) main.post { if (alive) showStatus("Terjemahan gagal: $e", 2500) }
@@ -838,9 +936,9 @@ class OverlayService : Service() {
     }
 
     private fun langLabel(): String {
-        val code = if (Config.sttOffline && Config.sttLang == "auto") "en" else Config.sttLang
+        val code = if ((Config.sttEngine != "whisper") && Config.sttLang == "auto") "en" else Config.sttLang
         val name = LANGS.firstOrNull { it.second == code }?.first ?: code
-        return if (Config.sttLang == "auto" && Config.sttOffline) "$name (pilih bahasa di menu)" else name
+        return if (Config.sttLang == "auto" && (Config.sttEngine != "whisper")) "$name (pilih bahasa di menu)" else name
     }
 
     /** Kotak subtitle langsung tampil dengan indikator, jadi jelas apakah audio sampai atau tidak. */
@@ -853,8 +951,15 @@ class OverlayService : Service() {
         partialBusy.set(false)
         lastPartialTr = 0L
         lastPartialSrc = ""
+        pendingP = null
+        lastPartialShown = ""
+        firstPartialEp = -1
+        lastRecMs = 0L
+        lastTrMs = 0L
+        speechStartAt = 0L
         synchronized(history) { history.clear() }
-        audioLabel = "$engine · ${langLabel()}"
+        Thread { Translator.warmUp() }.start()
+        audioLabel = "$engine · ${if (micSource()) "Mikrofon" else "Audio aplikasi"} · ${langLabel()}"
         ensureCaption()
         capInfo?.visibility = View.VISIBLE
         capInfo?.text = "🎧 Mendengarkan… $audioLabel. Putar videonya."
@@ -863,7 +968,10 @@ class OverlayService : Service() {
     /** Dipanggil dari thread audio tiap 100 ms. */
     private fun onAudioLevel(rms: Double) {
         val now = SystemClock.uptimeMillis()
-        if (rms > 150) lastLoudAt = now
+        if (rms > 150) {
+            if (now - lastLoudAt > 700) speechStartAt = now
+            lastLoudAt = now
+        }
         if (now - lastInfoUpdate < 300) return
         lastInfoUpdate = now
         main.post { if (alive && seg != null) updateInfo(rms) }
@@ -875,10 +983,21 @@ class OverlayService : Service() {
         val meter = "[" + "#".repeat(bars) + "-".repeat(5 - bars) + "]"
         val since = SystemClock.uptimeMillis() - maxOf(lastLoudAt, audioStartAt)
         info.text = if (since > 6000)
-            "⚠ Tidak ada suara dari aplikasi lain. Putar video dengan volume media menyala. " +
-                "Netflix dan sebagian aplikasi memblokir perekaman."
+            if (micSource())
+                "⚠ Mikrofon tidak mendengar suara. Putar video lewat speaker dengan volume cukup keras (bukan headset)."
+            else
+                "⚠ Tidak ada suara dari aplikasi lain. Putar video dengan volume media menyala. " +
+                    "Netflix dan sebagian aplikasi memblokir perekaman; coba sumber Mikrofon."
         else
-            "🎧 $meter  $audioLabel"
+            "🎧 $meter  $audioLabel" + latencyText()
+    }
+
+    /** Angka keterlambatan yang benar-benar terukur, supaya bisa dicek sendiri. */
+    private fun latencyText(): String {
+        val a = lastRecMs
+        val b = lastTrMs
+        if (a <= 0L && b <= 0L) return ""
+        return "\n⏱ teks asli +${a}ms · terjemahan +${b}ms"
     }
 
     private fun hideCaption() {

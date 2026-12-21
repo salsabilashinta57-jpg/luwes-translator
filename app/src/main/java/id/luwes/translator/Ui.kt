@@ -134,3 +134,50 @@ fun langChips(ctx: Context, onPick: () -> Unit = {}): HorizontalScrollView {
         addView(row)
     }
 }
+
+
+class OptionRow(val view: HorizontalScrollView, val refresh: () -> Unit)
+
+/** Baris pilihan umum (satu pilihan aktif). items = pasangan (label, kode). */
+fun optionRow(
+    ctx: Context,
+    items: List<Pair<String, String>>,
+    get: () -> String,
+    set: (String) -> Unit,
+    onChange: () -> Unit = {}
+): OptionRow {
+    val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+    val chips = mutableMapOf<String, TextView>()
+    fun refresh() {
+        chips.forEach { (code, t) ->
+            val on = code == get()
+            t.background = roundBg(if (on) C_ACCENT else C_SOFT, ctx.dp(16).toFloat())
+            t.setTextColor(if (on) C_DARK else C_TEXT)
+        }
+    }
+    items.forEach { (label, code) ->
+        val t = TextView(ctx).apply {
+            text = label
+            textSize = 13f
+            setPadding(ctx.dp(12), ctx.dp(6), ctx.dp(12), ctx.dp(6))
+            setOnClickListener { set(code); refresh(); onChange() }
+        }
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.rightMargin = ctx.dp(6)
+        row.addView(t, lp)
+        chips[code] = t
+    }
+    refresh()
+    val sv = HorizontalScrollView(ctx).apply {
+        isHorizontalScrollBarEnabled = false
+        addView(row)
+    }
+    return OptionRow(sv) { refresh() }
+}
+
+/** Online gratis (Google) hanya bisa mendengar lewat mikrofon. */
+fun normalizeStt(sourceChanged: Boolean) {
+    if (Config.sttEngine == "google" && Config.audioSrc == "app") {
+        if (sourceChanged) Config.sttEngine = "offline" else Config.audioSrc = "mic"
+    }
+}
