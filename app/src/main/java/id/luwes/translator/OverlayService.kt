@@ -699,6 +699,7 @@ class OverlayService : Service() {
             lastPartialSrc = t
             trExec.execute {
                 val prev = synchronized(history) { history.takeLast(2).toList() }
+            Translator.lastError = null
                 val idn = Translator.translateSpeech(t, prev)
                 if (idn.isNotBlank() && speechEpoch.get() == ep)
                     main.post { if (alive && seg != null && speechEpoch.get() == ep) setCaption(null, idn) }
@@ -713,12 +714,22 @@ class OverlayService : Service() {
         main.post { if (alive && seg != null) setCaption(t, null) }
         trExec.execute {
             val prev = synchronized(history) { history.takeLast(2).toList() }
+            Translator.lastError = null
             val idn = Translator.translateSpeech(t, prev)
             synchronized(history) {
                 history.add(t)
                 if (history.size > 6) history.removeAt(0)
             }
-            if (idn.isNotBlank()) main.post { if (alive && seg != null) setCaption(null, idn) }
+            main.post {
+                if (alive && seg != null) {
+                    if (idn.isNotBlank()) {
+                        setCaption(null, idn)
+                    } else {
+                        val err = Translator.lastError
+                        if (!err.isNullOrBlank()) showStatus("Terjemahan gagal: $err", 3000)
+                    }
+                }
+            }
         }
     }
 
