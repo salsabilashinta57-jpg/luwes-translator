@@ -7,6 +7,7 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.SystemClock
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -26,11 +27,31 @@ interface FrameSink {
 class AudioCapture(
     private val projection: MediaProjection,
     private val sink: FrameSink,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onLevel: (Double) -> Unit = {}
 ) {
-    private val SR = 16000
+    private val OUT = 16000
+    private var srcRate = 16000
+    private var srcCh = 1
     @Volatile private var running = false
     private var rec: AudioRecord? = null
+
+    @SuppressLint("NewApi", "MissingPermission")
+    private fun build(rate: Int, ch: Int, cfg: AudioPlaybackCaptureConfiguration): AudioRecord? = try {
+        val fmt = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(rate)
+            .setChannelMask(if (ch == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO)
+            .build()
+        val r = AudioRecord.Builder()
+            .setAudioFormat(fmt)
+            .setAudioPlaybackCaptureConfig(cfg)
+            .setBufferSizeInBytes(rate * ch * 2)
+            .build()
+        if (r.state == AudioRecord.STATE_INITIALIZED) r else { r.release(); null }
+    } catch (e: Exception) {
+        null
+    }
 
     @SuppressLint("NewApi", "MissingPermission")
     fun start(): Boolean {
@@ -41,19 +62,16 @@ class AudioCapture(
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
-            val fmt = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SR)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                .build()
-            val r = AudioRecord.Builder()
-                .setAudioFormat(fmt)
-                .setAudioPlaybackCaptureConfig(cfg)
-                .setBufferSizeInBytes(SR * 4)
-                .build()
-            if (r.state != AudioRecord.STATE_INITIALIZED) {
-                r.release()
-                onError("Gagal memulai perekam audio")
+            // Coba 16 kHz mono dulu; jika perangkat menolak, pakai 48 kHz stereo lalu diturunkan sendiri
+            var made = build(16000, 1, cfg)
+            if (made != null) {
+                srcRate = 16000; srcCh = 1
+            } else {
+                made = build(48000, 2, cfg)
+                srcRate = 48000; srcCh = 2
+            }
+            val r: AudioRecord = made ?: run {
+                onError("Perekam audio tidak bisa dibuat. Cek izin mikrofon, atau ROM belum mendukung.")
                 return false
             }
             rec = r
@@ -74,13 +92,37 @@ class AudioCapture(
     }
 
     private fun loop(r: AudioRecord) {
-        val buf = ShortArray(SR / 10)
+        val direct = srcRate == OUT && srcCh == 1
+        val inBuf = ShortArray(srcRate / 10 * srcCh)
+        val out = ShortArray(OUT / 10)
+        val ratio = srcRate / OUT
         try {
             while (running) {
-                val n = r.read(buf, 0, buf.size)
+                val n = r.read(inBuf, 0, inBuf.size)
                 if (n < 0) break
                 if (n == 0) continue
-                sink.frame(buf, n)
+                val use: ShortArray
+                val m: Int
+                if (direct) {
+                    use = inBuf
+                    m = n
+                } else {
+                    val frames = n / srcCh
+                    m = minOf(frames / ratio, out.size)
+                    for (i in 0 until m) {
+                        var acc = 0
+                        for (k in 0 until ratio) {
+                            for (c in 0 until srcCh) acc += inBuf[(i * ratio + k) * srcCh + c].toInt()
+                        }
+                        out[i] = (acc / (ratio * srcCh)).toShort()
+                    }
+                    use = out
+                }
+                if (m <= 0) continue
+                var sum = 0.0
+                for (i in 0 until m) { val v = use[i].toDouble(); sum += v * v }
+                onLevel(sqrt(sum / m))
+                sink.frame(use, m)
             }
         } catch (e: Throwable) {
             onError("Audio: ${e.message}")
@@ -139,15 +181,19 @@ class WhisperSink(
             lead.addLast(bytes)
             if (lead.size > 3) lead.removeFirst()
         }
-        // Jeda 450 ms atau 7 detik = kirim (lebih cepat dari sebelumnya)
-        if (inSpeech && (silenceMs >= 450 || chunk.size() >= 7 * SR * 2)) {
+        // Jeda 350 ms atau 5 detik = kirim
+        if (inSpeech && (silenceMs >= 350 || chunk.size() >= 5 * SR * 2)) {
             val pcm = chunk.toByteArray()
             val ms = speechMs
             chunk.reset(); inSpeech = false; silenceMs = 0; speechMs = 0
-            if (ms >= 600 && worker.queue.size < 3) {
+            if (ms >= 500 && worker.queue.size < 1) {
                 try {
+                    val t0 = SystemClock.uptimeMillis()
                     worker.execute {
-                        try { onChunk(pcm) } catch (e: Exception) { onError(e.message ?: "error") }
+                        // Buang potongan yang sudah basi supaya subtitle tidak makin tertinggal
+                        if (SystemClock.uptimeMillis() - t0 <= 8000) {
+                            try { onChunk(pcm) } catch (e: Exception) { onError(e.message ?: "error") }
+                        }
                     }
                 } catch (_: Exception) { }
             }

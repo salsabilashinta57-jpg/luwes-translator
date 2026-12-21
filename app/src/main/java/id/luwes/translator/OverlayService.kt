@@ -41,6 +41,8 @@ import org.vosk.Model
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -79,21 +81,31 @@ class OverlayService : Service() {
     private var voskBusy = false
     private val history = ArrayList<String>()
     private val speechEpoch = AtomicInteger(0)
-    private var lastPartialEpoch = -1
     private var lastPartialTr = 0L
     private var lastPartialSrc = ""
-    private val trExec = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>())
+    // Terjemahan sebagian dan akhir dipisah agar hasil akhir tidak mengantre di belakang yang sebagian
+    private val trPartial = Executors.newSingleThreadExecutor()
+    private val trFinal = Executors.newSingleThreadExecutor()
+    private val partialBusy = AtomicBoolean(false)
+    @Volatile private var finalStartedEp = -1
+    private var capEpoch = -1
     private var capView: View? = null
     private var capOrig: TextView? = null
     private var capIdn: TextView? = null
-    private val capHide = Runnable { hideCaption() }
+    private var capInfo: TextView? = null
+    @Volatile private var lastLoudAt = 0L
+    private var audioStartAt = 0L
+    private var lastInfoUpdate = 0L
+    private var audioLabel = ""
+    private val capHide = Runnable { if (seg != null) clearCaptionText() else hideCaption() }
 
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
     private val TYPE = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+    // Toast sering disembunyikan MIUI untuk aplikasi di latar belakang, jadi pesan pakai pil status
+    private fun toast(m: String) = showStatus(m, 3000)
 
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -108,7 +120,7 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         setupCapture(code, data)
         showBubble()
-        Toast.makeText(this, "Ketuk beruang = terjemahkan • tahan = menu", Toast.LENGTH_LONG).show()
+        showStatus("Ketuk beruang = terjemahkan • tahan = menu", 3500)
         // Panaskan OCR dan koneksi terjemahan agar terjemahan pertama langsung cepat
         Thread {
             Translator.warmUp()
@@ -298,10 +310,16 @@ class OverlayService : Service() {
         box.add(tv(this, "Bahasa ucapan video", 12f, C_MUTED), top = 10)
         box.add(langChips(this), top = 4)
 
-        box.add(pill(this, "✨  Terjemahkan sekarang", C_ACCENT, C_DARK) {
+        val act = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        act.add(pill(this, "✨  Terjemahkan", C_ACCENT, C_DARK) {
             closePanel(true)
             if (autoOn) autoForce() else translateScreen(true)
-        }, top = 12)
+        }, 0, WRAP, 2f, side = 3)
+        act.add(pill(this, "Tes subtitle", C_SOFT, C_TEXT) {
+            closePanel(true)
+            testCaption()
+        }, 0, WRAP, 1.2f, side = 3)
+        box.add(act, top = 12)
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row.add(pill(this, "Salin hasil", C_SOFT, C_TEXT) {
@@ -336,6 +354,8 @@ class OverlayService : Service() {
         hideStatus()
         val t = tv(this, msg, 13f, C_DARK, true)
         t.setPadding(dp(16), dp(8), dp(16), dp(8))
+        t.maxWidth = (realSize().first * 0.88f).toInt()
+        t.gravity = Gravity.CENTER
         t.background = roundBg(C_ACCENT, dp(20).toFloat())
         val lp = WindowManager.LayoutParams(
             WRAP, WRAP, TYPE,
@@ -455,7 +475,7 @@ class OverlayService : Service() {
         autoBase = null; autoPending = true; autoStable = 0L; autoFirstChange = SystemClock.uptimeMillis()
         autoBusy = false; autoRebaseAt = 0L; autoLastRun = 0L
         updateRing()
-        toast("Otomatis aktif: terjemahan muncul saat konten berubah")
+        Toast.makeText(this, "Otomatis aktif: terjemahan muncul saat konten berubah", Toast.LENGTH_SHORT).show()
         main.post(autoTick)
     }
 
@@ -535,7 +555,7 @@ class OverlayService : Service() {
         if (voskBusy) { toast("Sedang menyiapkan model suara…"); return }
         if (Build.VERSION.SDK_INT < 29) { toast("Terjemah suara butuh Android 10 atau lebih baru"); return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            toast("Izin mikrofon belum diberikan. Buka aplikasi dan izinkan.")
+            showStatus("Izin mikrofon belum diberikan. Buka Pengaturan > Aplikasi > Penerjemah Luwes > Izin > Mikrofon.", 7000)
             return
         }
         if (Config.sttOffline) startOffline()
@@ -559,17 +579,18 @@ class OverlayService : Service() {
             { pcm -> handleChunk(pcm) },
             { msg -> main.post { if (alive) showStatus(msg, 3000) } }
         )
-        val cap = AudioCapture(mp, sink) { msg -> main.post { if (alive) showStatus(msg, 3000) } }
+        val cap = AudioCapture(mp, sink, { msg -> main.post { if (alive) showStatus(msg, 6000) } }, { rms -> onAudioLevel(rms) })
         if (cap.start()) {
             seg = cap
             toast("Suara aktif (Whisper). Putar videonya.")
+            beginAudioUi("Whisper")
         } else {
             sink.close()
         }
         updateRing()
     }
 
-    /** Thread pekerja: Whisper -> terjemahan -> subtitle. */
+    /** Thread pekerja: Whisper -> teks asli langsung tampil -> terjemahan menyusul. */
     private fun handleChunk(pcm: ByteArray) {
         Stt.lastError = null
         val orig = Stt.transcribe(pcm, Config.sttLang)
@@ -581,20 +602,27 @@ class OverlayService : Service() {
         if (orig.isBlank()) return
         val prev = synchronized(history) { history.takeLast(2).toList() }
         if (prev.isNotEmpty() && prev.last() == orig) return
+        val ep = speechEpoch.incrementAndGet()
+        main.post { if (alive && seg != null) setCaption(ep, orig, null) }
+        Translator.lastError = null
         val idn = Translator.translateSpeech(orig, prev)
         synchronized(history) {
             history.add(orig)
             if (history.size > 6) history.removeAt(0)
         }
-        if (idn.isBlank()) return
-        main.post { if (alive && seg != null) setCaption(orig, idn) }
+        if (idn.isNotBlank()) {
+            main.post { if (alive && seg != null) setCaption(ep, null, idn) }
+        } else {
+            val e = Translator.lastError
+            if (e != null) main.post { if (alive) showStatus("Terjemahan gagal: $e", 2500) }
+        }
     }
 
     // ---- Offline (Vosk) ----
     private fun startOffline() {
         val info = VoskModels.info(Config.sttLang)
         if (info == null) {
-            toast("Bahasa ini belum didukung mode offline. Pilih Inggris, Jepang, Korea, Mandarin, Spanyol, atau Prancis.")
+            showStatus("Bahasa ini belum didukung mode offline. Pilih Inggris, Jepang, Korea, Mandarin, Spanyol, atau Prancis.", 6000)
             return
         }
         if (Config.sttLang == "auto") toast("Mode offline tidak bisa mendeteksi bahasa, memakai Inggris. Pilih bahasa di menu.")
@@ -665,10 +693,11 @@ class OverlayService : Service() {
             showStatus("Mesin suara offline gagal: ${t.message}", 4000)
             return
         }
-        val cap = AudioCapture(mp, sink) { msg -> main.post { if (alive) showStatus(msg, 3000) } }
+        val cap = AudioCapture(mp, sink, { msg -> main.post { if (alive) showStatus(msg, 6000) } }, { rms -> onAudioLevel(rms) })
         if (cap.start()) {
             seg = cap
             toast("Suara aktif (offline). Putar videonya.")
+            beginAudioUi("Offline")
         } else {
             sink.close()
         }
@@ -683,26 +712,32 @@ class OverlayService : Service() {
     }
 
     private fun longEnough(t: String, lang: String) =
-        if (lang == "ja" || lang == "zh") t.length >= 6 else t.split(" ").size >= 3
+        if (lang == "ja" || lang == "zh") t.length >= 4 else t.split(" ").size >= 2
 
-    /** Thread Vosk: teks sebagian tampil langsung; diterjemahkan tiap ~1,4 detik selama kalimat berjalan. */
+    /**
+     * Thread Vosk: teks asli sebagian tampil langsung; terjemahannya diperbarui tiap ~0,7 detik selama
+     * kalimat berjalan. Tiap kalimat punya nomor (epoch) supaya hasil lama tidak menimpa kalimat baru.
+     */
     private fun onPartialSpeech(raw: String, lang: String) {
         val t = cleanSpeech(raw, lang)
         if (t.isBlank()) return
         val ep = speechEpoch.get()
-        val fresh = lastPartialEpoch != ep
-        lastPartialEpoch = ep
-        main.post { if (alive && seg != null) setCaption(t, if (fresh) "" else null) }
+        main.post { if (alive && seg != null) setCaption(ep, t, null) }
         val now = SystemClock.uptimeMillis()
-        if (now - lastPartialTr > 1400 && longEnough(t, lang) && t != lastPartialSrc && trExec.queue.isEmpty()) {
+        if (now - lastPartialTr >= 700 && longEnough(t, lang) && t != lastPartialSrc &&
+            partialBusy.compareAndSet(false, true)
+        ) {
             lastPartialTr = now
             lastPartialSrc = t
-            trExec.execute {
-                val prev = synchronized(history) { history.takeLast(2).toList() }
-            Translator.lastError = null
-                val idn = Translator.translateSpeech(t, prev)
-                if (idn.isNotBlank() && speechEpoch.get() == ep)
-                    main.post { if (alive && seg != null && speechEpoch.get() == ep) setCaption(null, idn) }
+            trPartial.execute {
+                try {
+                    val prev = synchronized(history) { history.takeLast(2).toList() }
+                    val idn = Translator.translateSpeech(t, prev)
+                    if (idn.isNotBlank() && ep > finalStartedEp)
+                        main.post { if (alive && seg != null && ep > finalStartedEp) setCaption(ep, null, idn) }
+                } finally {
+                    partialBusy.set(false)
+                }
             }
         }
     }
@@ -710,9 +745,10 @@ class OverlayService : Service() {
     private fun onFinalSpeech(raw: String, lang: String) {
         val t = cleanSpeech(raw, lang)
         if (t.isBlank()) return
-        speechEpoch.incrementAndGet()
-        main.post { if (alive && seg != null) setCaption(t, null) }
-        trExec.execute {
+        val ep = speechEpoch.getAndIncrement()
+        finalStartedEp = ep
+        main.post { if (alive && seg != null) setCaption(ep, t, null) }
+        trFinal.execute {
             val prev = synchronized(history) { history.takeLast(2).toList() }
             Translator.lastError = null
             val idn = Translator.translateSpeech(t, prev)
@@ -720,15 +756,11 @@ class OverlayService : Service() {
                 history.add(t)
                 if (history.size > 6) history.removeAt(0)
             }
-            main.post {
-                if (alive && seg != null) {
-                    if (idn.isNotBlank()) {
-                        setCaption(null, idn)
-                    } else {
-                        val err = Translator.lastError
-                        if (!err.isNullOrBlank()) showStatus("Terjemahan gagal: $err", 3000)
-                    }
-                }
+            if (idn.isNotBlank()) {
+                main.post { if (alive && seg != null) setCaption(ep, null, idn) }
+            } else {
+                val e = Translator.lastError
+                if (e != null) main.post { if (alive) showStatus("Terjemahan gagal: $e", 2500) }
             }
         }
     }
@@ -742,6 +774,10 @@ class OverlayService : Service() {
             setPadding(dp(14), dp(8), dp(14), dp(10))
             background = roundBg(0xE6000000.toInt(), dp(14).toFloat())
         }
+        val inf = tv(this, "", 11f, C_ACCENT)
+        inf.gravity = Gravity.CENTER
+        inf.visibility = View.GONE
+        box.addView(inf)
         val o = tv(this, "", 12f, C_MUTED)
         o.gravity = Gravity.CENTER
         val t = tv(this, "", 17f, C_TEXT, true)
@@ -763,11 +799,20 @@ class OverlayService : Service() {
         capView = box
         capOrig = o
         capIdn = t
+        capInfo = inf
     }
 
-    /** orig/idn null = biarkan apa adanya; "" = kosongkan. */
-    private fun setCaption(orig: String?, idn: String?) {
+    /** ep = nomor kalimat. orig/idn null = biarkan; "" = kosongkan. Hasil kalimat lama diabaikan. */
+    private fun setCaption(ep: Int, orig: String?, idn: String?) {
+        if (ep < capEpoch) return
         ensureCaption()
+        if (ep > capEpoch) {
+            capEpoch = ep
+            capOrig?.text = ""
+            capOrig?.visibility = View.GONE
+            capIdn?.text = ""
+            capIdn?.visibility = View.GONE
+        }
         if (orig != null) {
             capOrig?.text = orig
             capOrig?.visibility = if (Config.showOrig && orig.isNotBlank()) View.VISIBLE else View.GONE
@@ -776,21 +821,79 @@ class OverlayService : Service() {
             capIdn?.text = idn
             capIdn?.visibility = if (idn.isBlank()) View.GONE else View.VISIBLE
         }
+        // Lama tampil mengikuti panjang kalimat, jadi tidak menumpuk ke ucapan berikutnya
+        val n = maxOf(capOrig?.text?.length ?: 0, capIdn?.text?.length ?: 0)
         main.removeCallbacks(capHide)
-        main.postDelayed(capHide, 7000)
+        main.postDelayed(capHide, (2800L + 45L * n).coerceIn(3500L, 9000L))
+    }
+
+    private fun testCaption() {
+        val ep = speechEpoch.incrementAndGet()
+        setCaption(ep, "This is a subtitle test", "Ini tes subtitle. Kalau kamu melihat ini, tampilan sudah benar.")
+    }
+
+    private fun clearCaptionText() {
+        capOrig?.text = ""; capOrig?.visibility = View.GONE
+        capIdn?.text = ""; capIdn?.visibility = View.GONE
+    }
+
+    private fun langLabel(): String {
+        val code = if (Config.sttOffline && Config.sttLang == "auto") "en" else Config.sttLang
+        val name = LANGS.firstOrNull { it.second == code }?.first ?: code
+        return if (Config.sttLang == "auto" && Config.sttOffline) "$name (pilih bahasa di menu)" else name
+    }
+
+    /** Kotak subtitle langsung tampil dengan indikator, jadi jelas apakah audio sampai atau tidak. */
+    private fun beginAudioUi(engine: String) {
+        audioStartAt = SystemClock.uptimeMillis()
+        lastLoudAt = 0L
+        speechEpoch.set(0)
+        finalStartedEp = -1
+        capEpoch = -1
+        partialBusy.set(false)
+        lastPartialTr = 0L
+        lastPartialSrc = ""
+        synchronized(history) { history.clear() }
+        audioLabel = "$engine · ${langLabel()}"
+        ensureCaption()
+        capInfo?.visibility = View.VISIBLE
+        capInfo?.text = "🎧 Mendengarkan… $audioLabel. Putar videonya."
+    }
+
+    /** Dipanggil dari thread audio tiap 100 ms. */
+    private fun onAudioLevel(rms: Double) {
+        val now = SystemClock.uptimeMillis()
+        if (rms > 150) lastLoudAt = now
+        if (now - lastInfoUpdate < 300) return
+        lastInfoUpdate = now
+        main.post { if (alive && seg != null) updateInfo(rms) }
+    }
+
+    private fun updateInfo(rms: Double) {
+        val info = capInfo ?: return
+        val bars = ((Math.log(1.0 + rms) / Math.log(6000.0)) * 5).toInt().coerceIn(0, 5)
+        val meter = "[" + "#".repeat(bars) + "-".repeat(5 - bars) + "]"
+        val since = SystemClock.uptimeMillis() - maxOf(lastLoudAt, audioStartAt)
+        info.text = if (since > 6000)
+            "⚠ Tidak ada suara dari aplikasi lain. Putar video dengan volume media menyala. " +
+                "Netflix dan sebagian aplikasi memblokir perekaman."
+        else
+            "🎧 $meter  $audioLabel"
     }
 
     private fun hideCaption() {
         main.removeCallbacks(capHide)
         capView?.let { runCatching { wm.removeView(it) } }
-        capView = null; capOrig = null; capIdn = null
+        capView = null; capOrig = null; capIdn = null; capInfo = null
+        capEpoch = -1
     }
 
     override fun onDestroy() {
         alive = false
         main.removeCallbacks(autoTick)
         seg?.stop(); seg = null
-        trExec.shutdownNow()
+        trPartial.shutdownNow()
+        trFinal.shutdownNow()
         if (started) {
             clearOverlay()
             hideStatus()

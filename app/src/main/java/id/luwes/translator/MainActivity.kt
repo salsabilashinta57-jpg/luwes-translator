@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private lateinit var sttDesc: TextView
 
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+    private var askedMic = false
 
     private fun field(hint: String, value: String, secret: Boolean) = EditText(this).apply {
         this.hint = hint
@@ -210,6 +211,12 @@ class MainActivity : Activity() {
         Config.model = model.text.toString().trim().ifEmpty { "claude-sonnet-5-5" }
         Config.sttKey = sttKey.text.toString().trim()
         Config.sttModel = sttModel.text.toString().trim()
+        if (!askedMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            askedMic = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 3)
+            Toast.makeText(this, "Izinkan mikrofon (untuk merekam audio video), lalu tekan Luncurkan lagi.", Toast.LENGTH_LONG).show()
+            return
+        }
         if (Config.premium && Config.apiKey.isBlank())
             Toast.makeText(this, "API key Claude kosong, memakai mesin gratis.", Toast.LENGTH_LONG).show()
         if (!Settings.canDrawOverlays(this)) {
